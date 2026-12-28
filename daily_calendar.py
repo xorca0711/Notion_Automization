@@ -91,6 +91,33 @@ def parse_title_date(title: str, year: int) -> dt.date | None:
         return None
 
 
+# Daily pages are normally created on their titled KST date. Allow a small
+# skew for advance creation or late/manual runs, but don't guess the year of
+# pages whose title and creation timestamp disagree by more than a week.
+DAILY_CREATION_SKEW_DAYS = 7
+# Don't revive stale tasks from an older year if the recent predecessor is missing.
+CROSS_YEAR_CARRY_DAYS = 7
+
+
+def dated_child_page(child: dict) -> dt.date | None:
+    """Resolve the year of an M/D title using its Notion creation date in KST."""
+    stamp = child.get("created_time")
+    if not isinstance(stamp, str):
+        return None
+    try:
+        created = dt.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if created.utcoffset() is None:
+        return None
+    created_day = created.astimezone(TZ).date()
+    for year in (created_day.year, created_day.year - 1, created_day.year + 1):
+        candidate = parse_title_date(child["title"], year)
+        if candidate and abs((candidate - created_day).days) <= DAILY_CREATION_SKEW_DAYS:
+            return candidate
+    return None
+
+
 # ----------------------------------------------------------------------------
 # Notion API helpers
 # ----------------------------------------------------------------------------
@@ -106,7 +133,11 @@ def list_child_pages(page_id: str) -> list[dict]:
         data = r.json()
         for b in data["results"]:
             if b["type"] == "child_page":
-                out.append({"id": b["id"], "title": b["child_page"]["title"]})
+                out.append({
+                    "id": b["id"],
+                    "title": b["child_page"]["title"],
+                    "created_time": b.get("created_time"),
+                })
         if not data.get("has_more"):
             break
         cursor = data["next_cursor"]
@@ -212,7 +243,7 @@ def deadline_within_window(text: str, today: dt.date) -> int | None:
     return best
 
 
-def find_prior_daily(today: dt.date) -> tuple[str | None, list[dict]]:
+def find_prior_daily(today: dt.date, home_children: list[dict]) -> tuple[str | None, list[dict]]:
     """
     Return (id_of_most_recent_prior_daily_page, home_stale_pages).
     - Carry-forward source: the single most recent page dated < today, searched
@@ -220,10 +251,9 @@ def find_prior_daily(today: dt.date) -> tuple[str | None, list[dict]]:
       matters because yesterday's page may already have been archived there.
     - home_stale_pages: daily pages still at HOME with date < today (to be moved).
     """
-    home_children = list_child_pages(HOME_PAGE_ID)
     home_dated = []
     for c in home_children:
-        d = parse_title_date(c["title"], today.year)
+        d = dated_child_page(c)
         if d and d < today:
             home_dated.append((d, c))
     home_dated.sort(key=lambda x: x[0])
@@ -233,12 +263,19 @@ def find_prior_daily(today: dt.date) -> tuple[str | None, list[dict]]:
     candidates = list(home_dated)
     for parent in [ARCHIVE_PAGE_ID, *LEGACY_PARENTS]:
         for c in list_child_pages(parent):
-            d = parse_title_date(c["title"], today.year)
+            d = dated_child_page(c)
             if d and d < today:
                 candidates.append((d, c))
+    candidates = [(date, child) for date, child in candidates
+                  if date.year == today.year or (today - date).days <= CROSS_YEAR_CARRY_DAYS]
     candidates.sort(key=lambda x: x[0])
-    prior_id = candidates[-1][1]["id"] if candidates else None
-    return prior_id, home_stale
+    if not candidates:
+        return None, home_stale
+    latest = candidates[-1][0]
+    prior_ids = {child["id"] for date, child in candidates if date == latest}
+    if len(prior_ids) != 1:
+        raise RuntimeError("Multiple pages for the prior date; refusing ambiguous carry-forward")
+    return prior_ids.pop(), home_stale
 
 
 # ----------------------------------------------------------------------------
@@ -411,14 +448,23 @@ def main() -> int:
             return 1
         source_error = True
 
-    prior_id, home_stale = find_prior_daily(today)
+    home_children = list_child_pages(HOME_PAGE_ID)
+    # A page with today's M/D but no reliable year could already be today's
+    # page. Stop before writes rather than create a duplicate or refresh it.
+    home_today = []
+    for child in home_children:
+        child_date = dated_child_page(child)
+        if child_date == today:
+            home_today.append(child)
+        elif child_date is None and parse_title_date(child["title"], today.year) == today:
+            raise RuntimeError("Cannot date a page with today's title; refusing an ambiguous write")
+    if len(home_today) > 1:
+        raise RuntimeError("Multiple pages for today; refusing an ambiguous refresh")
+
+    prior_id, home_stale = find_prior_daily(today, home_children)
 
     # 1) Create today's page at the 일상 메모 level (idempotent).
-    home_today = [c for c in list_child_pages(HOME_PAGE_ID)
-                  if parse_title_date(c["title"], today.year) == today]
     if home_today:
-        if len(home_today) > 1:
-            raise RuntimeError("Multiple pages for today; refusing an ambiguous refresh")
         page_id = home_today[0]["id"]
         print(f"Page for {today_title} already exists; refreshing automatic reminders only.")
     else:

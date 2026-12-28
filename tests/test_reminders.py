@@ -229,7 +229,8 @@ class QueryTests(unittest.TestCase):
              patch.object(r, "collect", side_effect=ValueError("bad source")), \
              patch.object(daily, "find_prior_daily", return_value=(None, [])), \
              patch.object(daily, "list_child_pages", return_value=[{
-                 "id": "today", "title": daily.title_for(dt.datetime.now(r.TZ).date())}]), \
+                 "id": "today", "title": daily.title_for(dt.datetime.now(r.TZ).date()),
+                 "created_time": dt.datetime.now(r.TZ).isoformat()}]), \
              patch.object(r, "sync") as sync:
             self.assertEqual(daily.main(), 1)
             sync.assert_not_called()
